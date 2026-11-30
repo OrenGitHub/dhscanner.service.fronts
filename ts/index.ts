@@ -14,7 +14,8 @@ app.post('/to/native/ts/ast', upload.single('source'), (req: Request, res: Respo
   if (req.file === undefined) {
     res.send({ status: 'FAIL' })
   } else {
-    const parser = new Parser('moish', `${req.file.buffer}`);
+    // the real name : the script kind ( TS vs TSX ) depends on the extension
+    const parser = new Parser(req.file.originalname ?? 'source.ts', `${req.file.buffer}`);
     const ast = parser.run();
     res.send(ast);
   }

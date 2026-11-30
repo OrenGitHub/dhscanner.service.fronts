@@ -9,7 +9,8 @@ export class Parser {
       sourceCode,
       ts.ScriptTarget.ES2015,
       true,
-      ts.ScriptKind.TSX
+      // a `.ts` file is not JSX : `<T>(x) => ..` and `<T>x` are generics / casts there
+      /\.(tsx|jsx)$/i.test(filename) ? ts.ScriptKind.TSX : ts.ScriptKind.TS
     );
   }
 
@@ -19,7 +20,80 @@ export class Parser {
     return `[${start.line+1}:${start.character+1}-${end.line+1}:${end.character+1}]`;
   }
 
+  // Type-level syntax. The grammar keeps exactly one thing from a type : the
+  // name of a simple type reference ( `req: NextRequest` -> `NextRequest` ).
+  // Every other type form ( union, literal, typeof, tuple, mapped, generic
+  // arguments, .. ) already maps to `Nothing`, so it is emitted as a bare
+  // `AnyKeyword`, and type parameter / argument lists ( `<T extends X>`,
+  // `f<T>()` ) are dropped. Declarations that hold only types ( interfaces,
+  // `declare` / type-only namespaces ) are dropped, like type aliases.
+  private static readonly KEYWORD_TYPES = new Set([
+    ts.SyntaxKind.AnyKeyword, ts.SyntaxKind.UnknownKeyword, ts.SyntaxKind.StringKeyword,
+    ts.SyntaxKind.NumberKeyword, ts.SyntaxKind.BooleanKeyword, ts.SyntaxKind.UndefinedKeyword,
+    ts.SyntaxKind.ObjectKeyword, ts.SyntaxKind.VoidKeyword, ts.SyntaxKind.NeverKeyword,
+  ]);
+
+  private isTypeOnlyStatement(stmt: ts.Statement): boolean {
+    if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) return true;
+    if (ts.isModuleDeclaration(stmt)) return this.isTypeOnlyModule(stmt);
+    return false;
+  }
+
+  private isTypeOnlyModule(node: ts.ModuleDeclaration): boolean {
+    if (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient) return true;
+    const body = node.body;
+    if (!body) return true;
+    if (ts.isModuleDeclaration(body)) return this.isTypeOnlyModule(body);
+    return (body as ts.ModuleBlock).statements.every((st) => this.isTypeOnlyStatement(st));
+  }
+
+  // the `<` .. `>` list of a node's type parameters / arguments, as child indices
+  private typeListChildren(node: ts.Node): Set<number> {
+    const skip = new Set<number>();
+    const list = (node as any).typeParameters ?? (node as any).typeArguments;
+    if (!list) return skip;
+    const n = node.getChildCount();
+    for (let i = 0; i < n; i++) {
+      const c = node.getChildAt(i);
+      if (c.kind === ts.SyntaxKind.SyntaxList && c.pos === list.pos) {
+        skip.add(i);
+        if (i > 0 && node.getChildAt(i - 1).kind === ts.SyntaxKind.LessThanToken) skip.add(i - 1);
+        if (i < n - 1 && node.getChildAt(i + 1).kind === ts.SyntaxKind.GreaterThanToken) skip.add(i + 1);
+      }
+    }
+    return skip;
+  }
+
+  // true when `node` was handled here
+  private parseTypeLevel(node: ts.Node): boolean {
+    if (ts.isInterfaceDeclaration(node)) return true;
+    // `declare function f(): T ;` / `declare const x: T ;` : ambient, types only
+    if ((ts.isFunctionDeclaration(node) || ts.isVariableStatement(node) || ts.isClassDeclaration(node) || ts.isEnumDeclaration(node))
+        && (ts.getCombinedModifierFlags(node as ts.Declaration) & ts.ModifierFlags.Ambient)) return true;
+    if (ts.isModuleDeclaration(node) && this.isTypeOnlyModule(node)) return true;
+    // `extends Base` keeps its name ; `implements Core.Container`,
+    // `extends mixin(A)` are not a plain name : `any`
+    if (ts.isExpressionWithTypeArguments(node)) {
+      if (ts.isIdentifier(node.expression)) return false;
+      this.ast += 'AnyKeyword' + this.locationize(node) + '()';
+      return true;
+    }
+    if (!ts.isTypeNode(node)) return false;
+    if (Parser.KEYWORD_TYPES.has(node.kind)) return false;
+    // `( { a } : { a: T } )` : the grammar reads params off an inline type literal
+    if (ts.isTypeLiteralNode(node)) return false;
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+      this.ast += 'TypeReference' + this.locationize(node) + '(';
+      this.ast += 'Identifier' + this.locationize(node.typeName) + '(' + node.typeName.getText() + ')';
+      this.ast += ')';
+      return true;
+    }
+    this.ast += 'AnyKeyword' + this.locationize(node) + '()';
+    return true;
+  }
+
   private parse(node: ts.Node) {
+    if (this.parseTypeLevel(node)) return;
     switch (node.kind) {
       // ignore completely:
       // ( deliberately fall-through )
@@ -39,7 +113,41 @@ export class Parser {
       case ts.SyntaxKind.LetKeyword:
       case ts.SyntaxKind.EndOfFileToken:
       case ts.SyntaxKind.ConstKeyword:
-      case ts.SyntaxKind.ExportAssignment:
+      // modifiers that change nothing the analysis reads ( like private / readonly )
+      case ts.SyntaxKind.ProtectedKeyword:
+      case ts.SyntaxKind.AbstractKeyword:
+      case ts.SyntaxKind.OverrideKeyword:
+      case ts.SyntaxKind.AccessorKeyword:
+        break;
+      // `for ( init ; ; )` : a missing condition / incrementor is `true`
+      // ( semicolons are not emitted, so the grammar could not tell which
+      // part is missing ; the loop is a `while ( cond )` downstream )
+      case ts.SyntaxKind.ForStatement: {
+        const f = node as ts.ForStatement;
+        const filler = (part: ts.Node | undefined, at: ts.Node) => {
+          if (part) { this.parse(part); return; }
+          this.ast += 'TrueKeyword' + this.locationize(at) + '()';
+        };
+        this.ast += ts.SyntaxKind[node.kind] + this.locationize(node) + '(';
+        for (let i = 0; i < node.getChildCount(); i++) {
+          const c = node.getChildAt(i);
+          if (c.kind === ts.SyntaxKind.CloseParenToken) {
+            filler(f.condition, c);
+            filler(f.incrementor, c);
+          }
+          if (c === f.condition || c === f.incrementor) continue;
+          this.parse(c);
+        }
+        this.ast += ')';
+        break;
+      }
+      // `10n` : an integer like any other ( the lexer reads digits only )
+      case ts.SyntaxKind.BigIntLiteral:
+        this.ast += 'FirstLiteralToken' + this.locationize(node) + '(' + String(Math.trunc(Number((node as ts.BigIntLiteral).text.replace(/n$/, ''))) || 0) + ')';
+        break;
+      // `#count` : a field named `count` ( the lexer's identifiers start with a letter )
+      case ts.SyntaxKind.PrivateIdentifier:
+        this.ast += 'Identifier' + this.locationize(node) + '(' + node.getText().slice(1) + ')';
         break;
       // irreplevant children, but important text !
       // ( deliberately fall-through )
@@ -112,10 +220,18 @@ export class Parser {
       case ts.SyntaxKind.SyntaxList:
       case ts.SyntaxKind.FirstStatement:
         const n = node.getChildCount();
+        const skipped = this.typeListChildren(node);
+        // a comma only between children that emit something : an ignored
+        // modifier ( `public readonly x` ) must not leave a stray comma
+        let emitted = false;
         for (let i=0;i<n;i++) {
-          const childi = node.getChildAt(i);
-          this.parse(childi);
-          if (i < (n-1)) { this.ast += ','; }
+          if (skipped.has(i)) continue;
+          const start = this.ast.length;
+          if (emitted) { this.ast += ','; }
+          const afterComma = this.ast.length;
+          this.parse(node.getChildAt(i));
+          if (this.ast.length === afterComma) { this.ast = this.ast.slice(0, start); }
+          else { emitted = true; }
         }
         break;
       default:
@@ -123,7 +239,9 @@ export class Parser {
         this.ast += this.locationize(node);
         this.ast += '(';
         const numchilds = node.getChildCount();
+        const skip = this.typeListChildren(node);
         for (let i=0;i<numchilds;i++) {
+          if (skip.has(i)) continue;
           const childi = node.getChildAt(i);
           this.parse(childi);
         }
@@ -147,6 +265,7 @@ export class Parser {
       this.parse(childi);
     }
     const cleaned = this.clean();
-    return cleaned;
+    // a file of types only ( see parseTypeLevel ) is still a valid program
+    return cleaned === '' ? 'EmptyStatement[1:1-1:1]()' : cleaned;
   }
 }
