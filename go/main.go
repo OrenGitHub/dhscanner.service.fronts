@@ -13,31 +13,23 @@ import (
     "github.com/gin-gonic/gin"
 )
 
-func cleanup_quoted(original string, quote string) string {
-    value := regexp.MustCompile(`(?m)Value: "` + quote + "(.*?)" + quote + `"`)
-    result := value.ReplaceAllStringFunc(original, func(match string) string {
-        start := len("Value: ") + 1
-        end := len(match) - 1
-        withoutValuePrefix := match[start:end]
-        contentNoQuotes := strings.ReplaceAll(withoutValuePrefix, `"`, "")
-        contentNoBackslash := strings.ReplaceAll(contentNoQuotes, "\\", "")
-        contentNoBackticks := strings.ReplaceAll(contentNoBackslash, "`", "")
-        return fmt.Sprintf("Value: \"%s\"", contentNoBackticks)
+// every literal value is printed by ast.Fprint as one Go quoted string, to the
+// end of its line : "\"x\"" , "`x`" , "'\"'" ; the parsers lexer wants plain
+// "x" , so drop quotes, backslashes and backticks inside it
+func cleanup_values(original string) string {
+    value := regexp.MustCompile(`(?m)Value: "(.*)"$`)
+    return value.ReplaceAllStringFunc(original, func(match string) string {
+        content := match[len(`Value: "`):len(match)-1]
+        content = strings.ReplaceAll(content, `"`, "")
+        content = strings.ReplaceAll(content, "\\", "")
+        content = strings.ReplaceAll(content, "`", "")
+        return fmt.Sprintf("Value: \"%s\"", content)
     })
-    return result
-}
-
-func cleanup_phase_1(original string) string {
-    return cleanup_quoted(original, "`")
-}
-
-func cleanup_phase_0(original string) string {
-    return cleanup_quoted(original, `\\\"`)
 }
 
 func cleanup(treeRaw string) string {
 
-    tree := cleanup_phase_1(cleanup_phase_0(treeRaw))
+    tree := cleanup_values(treeRaw)
     removeLineNumbers := regexp.MustCompile(`(?m)^\s*\d+  `)
     treeWithoutLineNumbers := removeLineNumbers.ReplaceAllString(tree, "")
     removeIndentingDots := regexp.MustCompile(`(?m)^(\.  )*`)
@@ -63,7 +55,9 @@ func toNativeGolangAst(c *gin.Context) {
     }
 
     fset := token.NewFileSet()
-    tree, err := parser.ParseFile(fset, "example.go", content, parser.AllErrors)
+    // no ( deprecated ) object resolution : with it, ast.Fprint prints an ident
+    // seen before as a back reference *(obj @ N) instead of the ident itself
+    tree, err := parser.ParseFile(fset, "example.go", content, parser.AllErrors|parser.SkipObjectResolution)
     if err != nil {
         c.String(http.StatusInternalServerError, "failed to parse golang file")
         return
