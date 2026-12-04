@@ -1,3 +1,5 @@
 fastapi
+# 1.46.0 changed _logs.get_logger, fastapi's telemetry middleware then 500s every request
+opentelemetry-api<1.46
 python-multipart
 uvicorn[standard]
