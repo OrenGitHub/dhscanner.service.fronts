@@ -92,8 +92,20 @@ export class Parser {
     return true;
   }
 
+  // `constructor( private readonly svc: Svc )` : a parameter property, it
+  // declares and assigns the field `svc`. Its accessibility / readonly
+  // modifier is the only mark of that, so it reaches the grammar as a
+  // `PublicKeyword` ( the one modifier a parameter accepts there ).
+  private static readonly PARAMETER_PROPERTY_MODIFIERS = new Set([
+    ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword,
+  ]);
+
   private parse(node: ts.Node) {
     if (this.parseTypeLevel(node)) return;
+    if (Parser.PARAMETER_PROPERTY_MODIFIERS.has(node.kind) && node.parent && ts.isParameter(node.parent)) {
+      this.ast += 'PublicKeyword' + this.locationize(node) + '()';
+      return;
+    }
     switch (node.kind) {
       // ignore completely:
       // ( deliberately fall-through )
