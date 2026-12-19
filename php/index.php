@@ -15,7 +15,9 @@
  *   GET  /healthcheck    -> 200 {"healthy": true}
  *   POST /to/php/ast     -> NodeDumper output of nikic/PhpParser ; a
  *                           `*.blade.php` upload is compiled to plain PHP
- *                           first ( Laravel's BladeCompiler )
+ *                           first ( Laravel's BladeCompiler ) ; a foreach
+ *                           over a short constant list is unrolled
+ *                           ( ConstantLoopUnroller )
  *
  * `php -S` invokes this script for every incoming request. We dispatch
  * on (REQUEST_METHOD, URI path) and emit the body directly via `echo`.
@@ -39,6 +41,7 @@ use PhpParser\NodeDumper;
 use PhpParser\ParserFactory;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
+use PhpParser\NodeFinder;
 use PhpParser\NodeVisitorAbstract;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\View\Compilers\BladeCompiler;
@@ -366,6 +369,333 @@ final class ViewNameNormalizer extends NodeVisitorAbstract
 }
 
 /**
+ * A `foreach` over a short list of constants is unrolled, one copy of the
+ * body per item, and the item's constant is propagated into that copy :
+ *
+ *     private $parts = [ 'users', 'posts' ];          // a private property no method assigns
+ *     foreach ( $this->parts as $part ) {             // ( or a constant array literal )
+ *         $method = "import_{$part}";
+ *         $this->{$method}();
+ *     }
+ *
+ * becomes
+ *
+ *     $part = 'users';  $method = "import_users";  $this->import_users();
+ *     $part = 'posts';  $method = "import_posts";  $this->import_posts();
+ *
+ * so a method name built from the item is a constant name again. The
+ * copies keep the body's locations ( the item's assignment is located at
+ * the loop variable, its value at the item ). Unrolled only : at most
+ * UNROLL_MAX items, each a string or an integer ( a constant key too
+ * when the loop binds a key ), a plain loop variable, by value, and no
+ * `break` / `continue` in the body. A loop variable the body assigns
+ * stops being a constant from there on ; so does any variable assigned
+ * inside a nested statement, after it.
+ */
+final class ConstantLoopUnroller extends NodeVisitorAbstract
+{
+    private const UNROLL_MAX = 64;
+
+    /** @var array<int, array<string, Node\Expr\Array_>> constant private properties, per enclosing class */
+    private array $classes = [];
+
+    public function enterNode(Node $node)
+    {
+        if ($node instanceof Node\Stmt\ClassLike) {
+            $this->classes[] = self::constantProperties($node);
+        }
+        return null;
+    }
+
+    public function leaveNode(Node $node)
+    {
+        if ($node instanceof Node\Stmt\ClassLike) {
+            array_pop($this->classes);
+            return null;
+        }
+        if (!($node instanceof Node\Stmt\Foreach_)) {
+            return null;
+        }
+        $items = $this->constantItems($node->expr);
+        if (
+            $items === null ||
+            count($items) === 0 ||
+            count($items) > self::UNROLL_MAX ||
+            $node->byRef ||
+            !self::plainVariable($node->valueVar) ||
+            ($node->keyVar !== null && !self::plainVariable($node->keyVar)) ||
+            self::breaks($node->stmts)
+        ) {
+            return null;
+        }
+        $unrolled = [];
+        foreach ($items as $index => $item) {
+            $known = [];
+            if ($node->keyVar !== null) {
+                $key = $item->key ?? new Node\Scalar\Int_($index, $item->getAttributes());
+                $unrolled[] = self::assign($node->keyVar, $key);
+                $known[$node->keyVar->name] = $key;
+            }
+            $unrolled[] = self::assign($node->valueVar, $item->value);
+            $known[$node->valueVar->name] = $item->value;
+            $body = self::copy($node->stmts);
+            Propagation::stmts($body, $known);
+            array_push($unrolled, ...$body);
+        }
+        return $unrolled;
+    }
+
+    /** @return Node\ArrayItem[]|null the items of a constant array the loop iterates */
+    private function constantItems(Node\Expr $iterated): ?array
+    {
+        $array = $iterated;
+        if (
+            $iterated instanceof Node\Expr\PropertyFetch &&
+            $iterated->var instanceof Node\Expr\Variable &&
+            $iterated->var->name === 'this' &&
+            $iterated->name instanceof Node\Identifier
+        ) {
+            $properties = end($this->classes);
+            $array = $properties === false ? null : ($properties[$iterated->name->toString()] ?? null);
+        }
+        if (!($array instanceof Node\Expr\Array_) || !self::constantArray($array)) {
+            return null;
+        }
+        return $array->items;
+    }
+
+    /** @return array<string, Node\Expr\Array_> */
+    private static function constantProperties(Node\Stmt\ClassLike $class): array
+    {
+        $properties = [];
+        foreach ($class->getProperties() as $property) {
+            if (!$property->isPrivate() || $property->isStatic()) {
+                continue;
+            }
+            foreach ($property->props as $prop) {
+                if ($prop->default instanceof Node\Expr\Array_ && self::constantArray($prop->default)) {
+                    $properties[$prop->name->toString()] = $prop->default;
+                }
+            }
+        }
+        foreach (self::assignedProperties($class) as $name) {
+            unset($properties[$name]);
+        }
+        return $properties;
+    }
+
+    /** the names of the `$this->p` a method of the class assigns ( any target position ) */
+    private static function assignedProperties(Node\Stmt\ClassLike $class): array
+    {
+        $finder = new NodeFinder();
+        $assigned = [];
+        $targets = [];
+        foreach ($finder->find($class->stmts, fn (Node $n) => true) as $n) {
+            if ($n instanceof Node\Expr\Assign || $n instanceof Node\Expr\AssignRef || $n instanceof Node\Expr\AssignOp) {
+                $targets[] = $n->var;
+            } elseif ($n instanceof Node\Expr\PreInc || $n instanceof Node\Expr\PreDec || $n instanceof Node\Expr\PostInc || $n instanceof Node\Expr\PostDec) {
+                $targets[] = $n->var;
+            } elseif ($n instanceof Node\Stmt\Unset_) {
+                array_push($targets, ...$n->vars);
+            } elseif ($n instanceof Node\Stmt\Foreach_) {
+                $targets[] = $n->valueVar;
+                if ($n->keyVar !== null) {
+                    $targets[] = $n->keyVar;
+                }
+            }
+        }
+        foreach ($targets as $target) {
+            foreach ($finder->findInstanceOf([$target], Node\Expr\PropertyFetch::class) as $fetch) {
+                if ($fetch->var instanceof Node\Expr\Variable && $fetch->var->name === 'this' && $fetch->name instanceof Node\Identifier) {
+                    $assigned[] = $fetch->name->toString();
+                }
+            }
+        }
+        return $assigned;
+    }
+
+    private static function constantArray(Node\Expr\Array_ $array): bool
+    {
+        foreach ($array->items as $item) {
+            if (
+                $item === null ||
+                $item->byRef ||
+                $item->unpack ||
+                !self::constant($item->value) ||
+                ($item->key !== null && !self::constant($item->key))
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static function constant(Node $value): bool
+    {
+        return $value instanceof Node\Scalar\String_ || $value instanceof Node\Scalar\Int_;
+    }
+
+    private static function plainVariable(?Node $var): bool
+    {
+        return $var instanceof Node\Expr\Variable && is_string($var->name);
+    }
+
+    /** a `break` / `continue` anywhere in the body ( nested loops included : kept simple ) */
+    private static function breaks(array $stmts): bool
+    {
+        return (new NodeFinder())->findFirst($stmts, fn (Node $n) => $n instanceof Node\Stmt\Break_ || $n instanceof Node\Stmt\Continue_) !== null;
+    }
+
+    private static function assign(Node\Expr\Variable $var, Node\Expr $value): Node\Stmt\Expression
+    {
+        $attributes = $var->getAttributes();
+        $assign = new Node\Expr\Assign(clone $var, self::copy([$value])[0], $attributes);
+        return new Node\Stmt\Expression($assign, $attributes);
+    }
+
+    /** a deep copy, locations kept */
+    private static function copy(array $nodes): array
+    {
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new class extends NodeVisitorAbstract {
+            public function enterNode(Node $node)
+            {
+                return clone $node;
+            }
+        });
+        return $traverser->traverse($nodes);
+    }
+}
+
+/**
+ * Constant propagation over the statements of one unrolled copy : a
+ * variable known to hold a constant string or integer is folded into a
+ * string interpolation ( `"import_{$part}"` ), a concatenation, and a
+ * method name ( `$this->{$method}()` -> `$this->import_users()` ).
+ * Straight line : an assignment of a constant makes its variable known,
+ * any other assignment makes it unknown ; a variable assigned anywhere
+ * inside a nested statement is unknown after it ( and inside it ).
+ */
+final class Propagation
+{
+    /** @param Node[] $stmts @param array<string, Node\Scalar> $known */
+    public static function stmts(array &$stmts, array $known): array
+    {
+        foreach ($stmts as $i => $stmt) {
+            if (
+                $stmt instanceof Node\Stmt\Expression &&
+                $stmt->expr instanceof Node\Expr\Assign &&
+                $stmt->expr->var instanceof Node\Expr\Variable &&
+                is_string($stmt->expr->var->name)
+            ) {
+                $stmt->expr->expr = self::expr($stmt->expr->expr, $known);
+                $value = $stmt->expr->expr;
+                $name = $stmt->expr->var->name;
+                if ($value instanceof Node\Scalar\String_ || $value instanceof Node\Scalar\Int_) {
+                    $known[$name] = $value;
+                } else {
+                    unset($known[$name]);
+                }
+                continue;
+            }
+            foreach (self::assignedVariables($stmt) as $name) {
+                unset($known[$name]);
+            }
+            $stmts[$i] = self::node($stmt, $known);
+        }
+        return $known;
+    }
+
+    /** fold every known variable below `$node` ( assignment targets excepted ) */
+    private static function node(Node $node, array $known): Node
+    {
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new class ($known) extends NodeVisitorAbstract {
+            public function __construct(private array $known) {}
+            public function leaveNode(Node $node)
+            {
+                if ($node instanceof Node\Expr) {
+                    $folded = Propagation::expr($node, $this->known);
+                    return $folded === $node ? null : $folded;
+                }
+                return null;
+            }
+        });
+        return $traverser->traverse([$node])[0];
+    }
+
+    public static function expr(Node\Expr $expr, array $known): Node\Expr
+    {
+        if ($expr instanceof Node\Scalar\InterpolatedString) {
+            $text = '';
+            foreach ($expr->parts as $part) {
+                if ($part instanceof Node\InterpolatedStringPart) {
+                    $text .= $part->value;
+                } elseif ($part instanceof Node\Expr\Variable && is_string($part->name) && isset($known[$part->name])) {
+                    $text .= (string) $known[$part->name]->value;
+                } else {
+                    return $expr;
+                }
+            }
+            return new Node\Scalar\String_($text, $expr->getAttributes());
+        }
+        if ($expr instanceof Node\Expr\BinaryOp\Concat) {
+            $left = self::constantOf($expr->left, $known);
+            $right = self::constantOf($expr->right, $known);
+            if ($left !== null && $right !== null) {
+                return new Node\Scalar\String_($left . $right, $expr->getAttributes());
+            }
+            return $expr;
+        }
+        if (
+            ($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\NullsafeMethodCall || $expr instanceof Node\Expr\StaticCall) &&
+            $expr->name instanceof Node\Expr
+        ) {
+            $name = self::constantOf($expr->name, $known);
+            if ($name !== null && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name) === 1) {
+                $expr->name = new Node\Identifier($name, $expr->name->getAttributes());
+            }
+            return $expr;
+        }
+        return $expr;
+    }
+
+    private static function constantOf(Node $expr, array $known): ?string
+    {
+        if ($expr instanceof Node\Scalar\String_ || $expr instanceof Node\Scalar\Int_) {
+            return (string) $expr->value;
+        }
+        if ($expr instanceof Node\Expr\Variable && is_string($expr->name) && isset($known[$expr->name])) {
+            return (string) $known[$expr->name]->value;
+        }
+        return null;
+    }
+
+    /** the plain variables assigned anywhere inside a statement */
+    private static function assignedVariables(Node $stmt): array
+    {
+        $names = [];
+        foreach ((new NodeFinder())->find([$stmt], fn (Node $n) => true) as $n) {
+            $targets = [];
+            if ($n instanceof Node\Expr\Assign || $n instanceof Node\Expr\AssignRef || $n instanceof Node\Expr\AssignOp) {
+                $targets[] = $n->var;
+            } elseif ($n instanceof Node\Stmt\Foreach_) {
+                $targets[] = $n->valueVar;
+                $targets[] = $n->keyVar;
+            } elseif ($n instanceof Node\Stmt\Unset_) {
+                $targets = $n->vars;
+            }
+            foreach ($targets as $target) {
+                if ($target instanceof Node\Expr\Variable && is_string($target->name)) {
+                    $names[] = $target->name;
+                }
+            }
+        }
+        return $names;
+    }
+}
+
+/**
  * Read the uploaded `source` file from a multipart POST.
  *
  * Returns the file's raw bytes on success, or null if either no file was
@@ -454,6 +784,11 @@ function handle_to_php_ast(): void
     $globals = new NodeTraverser();
     $globals->addVisitor(new NativeGlobalsNormalizer());
     $ast = $globals->traverse($ast);
+
+    // its own pass, before StringNormalizer : it reads and folds the raw string values
+    $unroller = new NodeTraverser();
+    $unroller->addVisitor(new ConstantLoopUnroller());
+    $ast = $unroller->traverse($ast);
 
     $traverser = new NodeTraverser();
     $traverser->addVisitor(new ViewNameNormalizer());
