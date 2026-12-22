@@ -43,6 +43,26 @@ A chain is rewritten only when its root is a name the file binds to a
 scanned module : `import a.b.c` binds `a`, `import a.b.c as m` binds `m`,
 `from a.b import c` binds `c` when `a/b/c.py` ( or a dir ) is scanned.
 Every replacement keeps the location of the expression it replaces.
+
+Relative imports are made absolute first, from the importing file's path :
+
+    from . import views              ( in netbox/account/urls.py )
+
+becomes
+
+    from netbox.account import views
+
+so they bind like any absolute import, and reach the parsers as one.
+
+A django project runs with the dir of its `manage.py` on the import path, so
+an absolute import that names no scanned module from the scan root, but one
+under such a dir, gets that dir as a prefix :
+
+    from account.views import LoginView    ( netbox/manage.py, netbox/account/views.py )
+
+becomes
+
+    from netbox.account.views import LoginView
 '''
 
 from __future__ import annotations
@@ -65,6 +85,8 @@ class SourceTree:
         self.files = {f for f in files if f.endswith('.py')}
         self.classes = {f: set(names) for f, names in (classes or {}).items()}
         self.functions = {f: set(names) for f, names in (functions or {}).items()}
+        # the dirs of the django `manage.py` files, below the scan root
+        self.roots = [f.split('/')[:-1] for f in self.files if f.endswith('/manage.py')]
         self.dirs: set[str] = set()
         for f in self.files:
             parts = f.split('/')[:-1]
@@ -74,6 +96,15 @@ class SourceTree:
     def is_module(self, parts: list[str]) -> bool:
         path = '/'.join(parts)
         return path in self.dirs or f'{path}.py' in self.files
+
+    def rooted(self, parts: list[str]) -> list[str]:
+        '''`parts` as a module from the scan root : as is, or under a `manage.py` dir'''
+        if self.is_module(parts):
+            return parts
+        for root in self.roots:
+            if self.is_module(root + parts):
+                return root + parts
+        return parts
 
     def is_class(self, parts: list[str], symbol_index: int) -> bool:
         module_file = '/'.join(parts[:symbol_index]) + '.py'
@@ -209,13 +240,40 @@ def _subclass(alias: str, where: ast.expr) -> ast.stmt:
     ), where)
 
 
+def absolute_imports(tree: ast.Module, filename: str) -> ast.Module:
+    '''
+    `from . import views` / `from ..utils import x` -> the absolute module,
+    from the importing file's package ( its dir, one level up per extra dot ).
+    A relative import that climbs above the scanned root is left as is.
+    '''
+    package = filename.replace('\\', '/').split('/')[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            up = node.level - 1
+            if up > len(package):
+                continue
+            base = package[:len(package) - up]
+            parts = base + (node.module.split('.') if node.module else [])
+            if parts:
+                node.module = '.'.join(parts)
+                node.level = 0
+    return tree
+
+
 def rewrite(
     tree: ast.Module,
     files: typing.Iterable[str],
     classes: typing.Optional[dict[str, list[str]]] = None,
-    functions: typing.Optional[dict[str, list[str]]] = None
+    functions: typing.Optional[dict[str, list[str]]] = None,
+    filename: typing.Optional[str] = None
 ) -> ast.Module:
+    if filename is not None:
+        tree = absolute_imports(tree, filename)
     source_tree = SourceTree(files, classes, functions)
+    if source_tree.roots:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                node.module = '.'.join(source_tree.rooted(node.module.split('.')))
     bound = _bindings(tree, source_tree)
     if not bound:
         return tree

@@ -55,7 +55,7 @@ async def parse(
     if python_files:
         classes = json.loads(python_classes) if python_classes else None
         functions = json.loads(python_functions) if python_functions else None
-        original_tree = rewrite.rewrite(original_tree, json.loads(python_files), classes, functions)
+        original_tree = rewrite.rewrite(original_tree, json.loads(python_files), classes, functions, decoded_filename)
     normalized_tree = ReplaceQuotes().visit(original_tree)
     result = ast.dump(normalized_tree, include_attributes=True)
     return fastapi.Response(content=result, media_type="text/plain")
